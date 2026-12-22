@@ -1,6 +1,5 @@
 import html, io
 from datetime import date
-from pathlib import Path
 from xml.sax.saxutils import escape
 import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -23,17 +22,25 @@ div[data-testid="stMetric"] *{{color:#111}}
 
 @st.cache_data
 def load(src):
-    d = pd.read_csv(src)
+    if src.name.lower().endswith(".xlsx"):
+        d = pd.read_excel(src)
+    else:
+        d = pd.read_csv(src, sep=None, engine="python", encoding="utf-8-sig")
+    miss = [c for c in ["sku", "model_name", "category", "final_price", "rating", "reviews_count"] if c not in d.columns]
+    if miss:
+        raise ValueError("missing columns: " + ", ".join(miss))
     d["category"] = d["category"].fillna("Unknown").map(lambda x: html.unescape(str(x)))
     for c in ["final_price", "rating", "reviews_count"]:
         d[c] = pd.to_numeric(d[c], errors="coerce")
     return d
 
-path = Path(__file__).parent / "Ikea-dataset-sample.csv"
-src = path if path.exists() else st.sidebar.file_uploader("CSV file", type="csv")
+src = st.sidebar.file_uploader("Upload your data (CSV or Excel)", type=["csv", "xlsx"])
 if src is None:
-    st.info("Upload the product CSV file."); st.stop()
-raw = load(src)
+    st.info("Upload your product file from the sidebar to start."); st.stop()
+try:
+    raw = load(src)
+except Exception as e:
+    st.error(f"Could not read this file: {e}"); st.stop()
 rate = st.sidebar.number_input("Exchange rate: 1 USD = ? MAD", 5.0, 20.0, 10.0, 0.05)
 cats = st.sidebar.multiselect("Category", sorted(raw["category"].unique()))
 author = st.sidebar.text_input("Author (PDF cover)", "")
