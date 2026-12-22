@@ -1,96 +1,167 @@
-import html
+import html, io
+from datetime import date
 from pathlib import Path
+from xml.sax.saxutils import escape
+import matplotlib; matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import pandas as pd, plotly.express as px, streamlit as st
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, PageBreak
 
-st.set_page_config(page_title="IKEA Dashboard", page_icon="📊", layout="wide")
-B, Y = "#0058A3", "#FFDB00"
-COLORS = [B, Y, "#003E72", "#4A90D9", "#F2B705", "#9BC4EA"]
+st.set_page_config(page_title="Product Analysis Report", layout="wide")
+NAVY, BLUE, GRID = "#00386B", "#0766D1", "#C1C9D6"
 st.markdown(f"""<style>
-[data-testid="stAppViewContainer"]{{background:#f0f2f6}}
-[data-testid="stSidebar"]{{background:{B}}}
-[data-testid="stSidebar"] h3,[data-testid="stSidebar"] label,[data-testid="stSidebar"] p{{color:white!important}}
-div[data-testid="stMetric"]{{background:white;border-radius:12px;padding:16px;box-shadow:0 2px 8px rgba(0,0,0,.07);border-top:4px solid {Y}}}
-div[data-testid="stMetric"] *{{color:#1e2d3d}}
-.section-title{{font-size:16px;font-weight:600;color:#1e2d3d;margin:18px 0 10px;border-left:4px solid {B};padding-left:10px}}
-.note{{background:white;border-left:4px solid {Y};border-radius:0 8px 8px 0;padding:10px 14px;margin:5px 0;color:#1e2d3d;font-size:13px}}
-@media print{{[data-testid="stSidebar"],header{{display:none}} *{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}}}
+[data-testid="stAppViewContainer"]{{background:#F4F6F9}}
+html,body,[data-testid="stMarkdownContainer"]{{font-family:Arial,sans-serif}}
+div[data-testid="stMetric"]{{background:white;border:1px solid {GRID};border-top:3px solid {NAVY};padding:12px}}
+div[data-testid="stMetric"] *{{color:#111}}
+.bar{{background:{NAVY};color:white;padding:14px 20px;font-size:20px;font-weight:bold}}
+.sec{{border-bottom:2px solid {NAVY};color:{NAVY};font-weight:bold;margin:18px 0 8px}}
 </style>""", unsafe_allow_html=True)
 
-def title(t): st.markdown(f'<div class="section-title">{t}</div>', unsafe_allow_html=True)
-def note(t): st.markdown(f'<div class="note">{t}</div>', unsafe_allow_html=True)
-def show(fig):
-    fig.update_layout(height=340, margin=dict(t=45,b=10,l=10,r=10), showlegend=False, paper_bgcolor="white", plot_bgcolor="white", font_color="#1e2d3d")
-    st.plotly_chart(fig, width="stretch", theme=None)
-
 @st.cache_data
-def load():
-    d = pd.read_csv(Path(__file__).parent / "Ikea-dataset-sample.csv")
-    d["category"] = d["category"].map(html.unescape)
+def load(src):
+    d = pd.read_csv(src)
+    d["category"] = d["category"].fillna("Unknown").map(lambda x: html.unescape(str(x)))
+    for c in ["final_price", "rating", "reviews_count"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
     return d
 
-raw = load()
-with st.sidebar:
-    st.markdown("### ⚙️ Settings")
-    rate = st.number_input("1 USD = ? MAD", 5.0, 20.0, 10.0, 0.05)
-    cats = st.multiselect("Category", sorted(raw["category"].unique()))
-    printing = st.toggle("Print view (all sections)")
-
-df = raw[raw["category"].isin(cats)] if cats else raw.copy()
+path = Path(__file__).parent / "Ikea-dataset-sample.csv"
+src = path if path.exists() else st.sidebar.file_uploader("CSV file", type="csv")
+if src is None:
+    st.info("Upload the product CSV file."); st.stop()
+raw = load(src)
+rate = st.sidebar.number_input("Exchange rate: 1 USD = ? MAD", 5.0, 20.0, 10.0, 0.05)
+cats = st.sidebar.multiselect("Category", sorted(raw["category"].unique()))
+author = st.sidebar.text_input("Author (PDF cover)", "")
+df = raw[raw["category"].isin(cats)] if cats else raw
 df = df.assign(price_mad=df["final_price"] * rate)
-priced, rated, n = df.dropna(subset=["price_mad"]), df.dropna(subset=["rating"]), len(df)
+n = len(df)
+if n == 0:
+    st.warning("No data."); st.stop()
+priced, rated = df.dropna(subset=["price_mad"]), df.dropna(subset=["rating"])
 
-st.markdown(f'<div style="background:{B};padding:18px 24px;border-radius:14px;border-bottom:6px solid {Y};color:white;margin-bottom:18px"><b style="font-size:20px">IKEA — Product Dashboard for B2B Decisions</b><br><span style="font-size:12px">{n:,} products · prices in MAD (1 USD = {rate:.2f} MAD) · no customer or sales data</span></div>', unsafe_allow_html=True)
+# ---------- tables ----------
+def describe():
+    rows = []
+    for col, name in [("price_mad", "Price (MAD)"), ("rating", "Rating"), ("reviews_count", "Reviews")]:
+        s = df[col].dropna()
+        v = [s.mean(), s.std(), s.min(), s.quantile(.25), s.median(), s.quantile(.75), s.max()]
+        rows.append([name, len(s), n - len(s)] + ["." if pd.isna(x) else f"{x:,.1f}" for x in v])
+    return pd.DataFrame(rows, columns=["Variable", "N", "N Miss", "Mean", "Std Dev", "Min", "Q1", "Median", "Q3", "Max"])
+
+def by_category():
+    g = df.groupby("category").agg(Products=("category", "size"), Median_price=("price_mad", "median"), Mean_rating=("rating", "mean"))
+    g["Percent"] = g["Products"] / n * 100
+    g = g.sort_values("Products", ascending=False).head(10).reset_index()
+    g.columns = ["Category", "Products", "Median price (MAD)", "Mean rating", "Percent"]
+    return g.round(1).astype(object).fillna(".")
 
 def quality():
-    title("Data quality (read first)")
-    c = st.columns(4)
-    c[0].metric("Products", f"{n:,}")
-    c[1].metric("With price", f"{len(priced)/n:.0%}")
-    c[2].metric("With rating", f"{len(rated)/n:.0%}")
-    c[3].metric("Duplicate SKUs", int(df["sku"].duplicated().sum()))
-    cols = {"final_price":"Price","rating":"Rating","model_name":"Product name","color":"Colour","size":"Size","designer":"Designer"}
-    q = pd.DataFrame({"Field": list(cols.values()), "Missing %": [round(df[k].isna().mean()*100,1) for k in cols]})
-    show(px.bar(q, x="Missing %", y="Field", orientation="h", text="Missing %", range_x=[0,110], color_discrete_sequence=[B], title="Missing values"))
-    if not df["in_stock"].any(): note("⚠️ Every product shows <b>not in stock</b>. This field looks wrong: do not use it.")
-    note("⚠️ No customers, orders or payments in this file: the B2B customer situation <b>cannot be measured</b>.")
+    cols = {"final_price": "Price", "rating": "Rating", "model_name": "Product name", "color": "Colour", "size": "Size", "designer": "Designer"}
+    return pd.DataFrame([[v, int(df[k].isna().sum()), round(df[k].isna().mean() * 100, 1)] for k, v in cols.items() if k in df], columns=["Variable", "N Miss", "Percent missing"])
 
-def overview():
-    title("Overview")
-    c = st.columns(4)
-    money = lambda v: "n/a" if pd.isna(v) else f"{v:,.0f} MAD"
-    c[0].metric("Median price", money(priced["price_mad"].median()))
-    c[1].metric("Average price", money(priced["price_mad"].mean()))
-    c[2].metric("Average rating", "n/a" if rated.empty else f"{rated['rating'].mean():.1f} / 5")
-    c[3].metric("Categories", df["category"].nunique())
-    a, b = st.columns(2)
-    with a:
-        top = df["category"].value_counts().head(10).rename_axis("Category").reset_index(name="Products")
-        fig = px.bar(top, x="Products", y="Category", orientation="h", text="Products", color_discrete_sequence=[B], title="Top categories by number of products")
-        fig.update_yaxes(autorange="reversed"); show(fig)
-    with b:
-        if priced.empty: st.info("No price for this selection.")
-        else:
-            bands = pd.cut(priced["price_mad"], [0,200,500,1000,3000,float("inf")], labels=["≤200","200–500","500–1,000","1,000–3,000",">3,000"]).value_counts(sort=False)
-            show(px.bar(x=bands.index.astype(str), y=bands.values, text=bands.values, labels={"x":"Price (MAD)","y":"Products"}, color_discrete_sequence=[B], title="Price bands"))
+def low_rated():
+    x = df[df["rating"] < 3.5].sort_values("reviews_count", ascending=False).head(10)
+    return x[["sku", "model_name", "category", "rating", "reviews_count", "price_mad"]].round(1).astype(object).fillna(".")
 
-def analysis():
-    title("Analysis and actions")
-    if n: note(f"Range: <b>{df['category'].value_counts().index[0]}</b> is the largest category. This is range size, not sales.")
-    note(f"Price list: <b>{n-len(priced):,}</b> products have no price. Ask for the full list before making a B2B offer.")
-    low = rated[rated["rating"] < 3.5].sort_values("reviews_count", ascending=False)
-    note(f"Quality: <b>{len(low)}</b> products are rated below 3.5. Check them before offering them to business customers.")
-    if len(low): st.dataframe(low[["sku","model_name","category","rating","reviews_count","price_mad"]].head(10).round(1), hide_index=True, width="stretch")
-    note("Next step: request customers, orders (date, quantity, amount) and payments for the last 12–24 months.")
+def bands():
+    b = pd.cut(priced["price_mad"], [0, 200, 500, 1000, 3000, float("inf")], labels=["<=200", "200-500", "500-1,000", "1,000-3,000", ">3,000"], include_lowest=True)
+    return b.value_counts(sort=False).rename_axis("Price band (MAD)").reset_index(name="Products")
 
-def data():
-    title("Data")
-    out = df[["sku","model_name","category","final_price","price_mad","rating","reviews_count"]].rename(columns={"final_price":"price_usd"})
-    st.dataframe(out, hide_index=True, width="stretch", height=420)
-    st.download_button("📥 Export CSV", out.to_csv(index=False, sep=";").encode("utf-8-sig"), "ikea_mad.csv", "text/csv")
+def findings():
+    top = df["category"].value_counts()
+    out = [f"Largest category: {top.index[0]} ({top.iloc[0] / n:.1%} of products). This measures range size, not sales.",
+           f"{n - len(priced):,} products ({(n - len(priced)) / n:.1%}) have no price. Complete the price list before any offer."]
+    if len(priced):
+        out.append(f"Median price is {priced.price_mad.median():,.0f} MAD and mean price is {priced.price_mad.mean():,.0f} MAD.")
+    both = df[["price_mad", "rating"]].dropna()
+    if len(both) > 2:
+        r = both.price_mad.corr(both.rating, method="spearman")
+        if pd.notna(r):
+            out.append(f"Spearman correlation between price and rating: {r:.2f} (N = {len(both):,}). Correlation is not causation.")
+    out.append(f"{int((df.rating < 3.5).sum()):,} products are rated below 3.5: review them first.")
+    if "in_stock" in df and not df["in_stock"].astype(str).str.lower().eq("true").any():
+        out.append("No product is marked in stock: verify this field before using it.")
+    out.append("The file has no customers or orders, so sales and customer behaviour cannot be measured.")
+    return out
 
-if printing:
-    st.caption("Press Ctrl+P, then Save as PDF.")
-    quality(); overview(); analysis()
-else:
-    for tab, f in zip(st.tabs(["✅ Data quality","📊 Overview","🔍 Analysis","🗂️ Data"]), [quality, overview, analysis, data]):
-        with tab: f()
+# ---------- PDF ----------
+def chart(labels, values, title):
+    fig, ax = plt.subplots(figsize=(7.2, 3.2), dpi=180)
+    ax.barh([str(x) for x in labels], values, color=BLUE, edgecolor=NAVY)
+    ax.invert_yaxis(); ax.set_title(title, color=NAVY, fontweight="bold"); ax.grid(axis="x", color=GRID); ax.set_axisbelow(True)
+    buf = io.BytesIO(); fig.tight_layout(); fig.savefig(buf, format="png"); plt.close(fig); buf.seek(0)
+    return Image(buf, width=510, height=227)
+
+def make_pdf():
+    S = getSampleStyleSheet()
+    for k in ["Title", "Heading2"]:
+        S[k].textColor = colors.HexColor(NAVY)
+    cell = S["BodyText"].clone("cell", fontSize=7, leading=9)
+    head = cell.clone("head", textColor=colors.white, fontName="Helvetica-Bold")
+    def table(t, widths=None):
+        data = [[Paragraph(escape(str(c)), head) for c in t.columns]] + [[Paragraph(escape(str(v)), cell) for v in r] for r in t.values]
+        x = Table(data, colWidths=widths or [515 / len(t.columns)] * len(t.columns), repeatRows=1)
+        x.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY)), ("GRID", (0, 0), (-1, -1), .4, colors.HexColor(GRID)),
+                               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#EDF2F9")]), ("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
+        return x
+    def footer(c, d):
+        c.setStrokeColor(colors.HexColor(NAVY)); c.line(40, 40, 555, 40)
+        c.setFont("Helvetica", 8); c.drawString(40, 28, "Product Analysis Report"); c.drawRightString(555, 28, f"Page {d.page}")
+    story = [Paragraph("Product Analysis Report", S["Title"]),
+             Paragraph(escape(f"{author} | {date.today():%d %B %Y} | {n:,} products | 1 USD = {rate:.2f} MAD"), S["Normal"]),
+             Paragraph(escape("Filter: " + (", ".join(cats) if cats else "all categories")), S["Normal"]),
+             Paragraph("1. Key findings", S["Heading2"])]
+    story += [Paragraph(escape(f), S["Normal"], bulletText="•") for f in findings()]
+    story += [Paragraph("2. Summary statistics", S["Heading2"]), table(describe()),
+              Paragraph("3. Data quality", S["Heading2"]), table(quality()), PageBreak(),
+              Paragraph("4. Top categories", S["Heading2"])]
+    g = by_category()
+    story += [chart(g["Category"], g["Products"], "Number of products"), table(g), Paragraph("5. Price distribution", S["Heading2"])]
+    b = bands()
+    story += [chart(b.iloc[:, 0], b["Products"], "Products by price band (MAD)")]
+    low = low_rated()
+    if len(low):
+        story += [Paragraph("6. Lowest-rated products with most reviews", S["Heading2"]), table(low)]
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=40, rightMargin=40, topMargin=40, bottomMargin=55).build(story, onFirstPage=footer, onLaterPages=footer)
+    return buf.getvalue()
+
+# ---------- screen ----------
+def sec(t): st.markdown(f'<div class="sec">{t}</div>', unsafe_allow_html=True)
+def show(t): st.dataframe(t, hide_index=True, width="stretch")
+def bar(x, y, title):
+    fig = px.bar(x=y, y=x, orientation="h", title=title, color_discrete_sequence=[BLUE], labels={"x": "Products", "y": ""})
+    fig.update_yaxes(autorange="reversed"); fig.update_layout(paper_bgcolor="white", plot_bgcolor="white", font_color="#111")
+    st.plotly_chart(fig, width="stretch", theme=None)
+
+st.markdown('<div class="bar">Product Analysis Report</div>', unsafe_allow_html=True)
+st.download_button("Download PDF report", make_pdf(), "product_report.pdf", "application/pdf", type="primary")
+k = st.columns(4)
+k[0].metric("Products", f"{n:,}")
+k[1].metric("Median price (MAD)", f"{priced.price_mad.median():,.0f}" if len(priced) else "n/a")
+k[2].metric("Mean rating", f"{rated.rating.mean():.2f}" if len(rated) else "n/a")
+k[3].metric("Price coverage", f"{len(priced) / n:.0%}")
+t1, t2, t3, t4 = st.tabs(["Summary", "Distributions", "Data quality", "Data"])
+with t1:
+    sec("Key findings")
+    for f in findings(): st.write("- " + f)
+    sec("Summary statistics"); show(describe())
+with t2:
+    g, b = by_category(), bands()
+    a, c = st.columns(2)
+    with a: bar(g["Category"], g["Products"], "Top categories")
+    with c: bar(b.iloc[:, 0].astype(str), b["Products"], "Price bands (MAD)")
+    sec("Category table"); show(g)
+with t3:
+    sec("Missing values"); show(quality())
+    st.write(f"Duplicate SKUs: {int(df['sku'].duplicated().sum())}")
+    sec("Low-rated products"); show(low_rated())
+with t4:
+    out = df[["sku", "model_name", "category", "final_price", "price_mad", "rating", "reviews_count"]].rename(columns={"final_price": "price_usd"})
+    show(out)
+    st.download_button("Export CSV", out.to_csv(index=False, sep=";").encode("utf-8-sig"), "products_mad.csv", "text/csv")
