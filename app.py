@@ -1,10 +1,17 @@
 import plotly.express as px, streamlit as st
 import pandas as pd
 import analytics as an, reports
+import extra
 
 NAVY, BLUE, YELLOW = "#00386B", "#0058A3", "#FFDB00"
 st.set_page_config(page_title="B2B Customer Intelligence", layout="wide")
-st.title("B2B Sales Dashboard")
+st.markdown(f"""<style>
+h1, h2, h3 {{color: {NAVY};}}
+[data-testid="stSidebar"] {{border-right: 6px solid {YELLOW};}}
+[data-testid="stMetric"] {{border-top: 4px solid {BLUE};}}
+.stButton button, .stDownloadButton button {{background: {NAVY}; color: white;}}
+</style>""", unsafe_allow_html=True)
+st.title("B2B Customer Intelligence · v2")
 st.caption("Demo data")
 src = st.sidebar.file_uploader("Upload customer file (CSV or Excel)", type=["csv", "xlsx"])
 if src is None:
@@ -17,8 +24,10 @@ miss = [c for c in an.NEED if c not in raw]
 if miss:
     st.error("Missing columns: " + ", ".join(miss)); st.stop()
 
-PAGES = ["Dashboard", "Sales and revenue", "Customers and RFM", "Retention and churn risk", "Services and opportunities", "Action center and data quality"]
-page = st.sidebar.radio("Section", PAGES)
+PAGES = ["Dashboard", "Sales & Revenue", "Customer Intelligence", "Retention & Risk", "Services & Opportunities", "Action Center"]
+PAGES += extra.PAGES
+MENU = PAGES[:2] + [PAGES[2], extra.PAGES[0], PAGES[3], PAGES[4], extra.PAGES[1], extra.PAGES[2], extra.PAGES[3], PAGES[5], extra.PAGES[4]]
+page = st.sidebar.radio("Section", MENU)
 d = an.prepare(raw)
 chosen = []
 for col, label in [("segment", "Segment"), ("city", "City"), ("sector", "Sector")]:
@@ -29,7 +38,8 @@ limit = st.sidebar.slider("Inactive after (days)", 60, 365, 180, 30)
 warn = st.sidebar.slider("At risk after (days)", 30, limit - 30, min(90, limit - 30), 10)
 if d.empty:
     st.warning("No data for this selection."); st.stop()
-d = an.analyse(d, warn, limit)
+# Scores are computed on the whole file, then filtered
+d = an.analyse(an.prepare(raw), warn, limit).loc[d.index]
 
 total, orders = d.total_spent_ttc_mad.sum(), d.total_orders.sum()
 units, returned = d.units_bought.sum(), d.units_returned.sum()
@@ -51,6 +61,9 @@ def bar(t, x, y, title, where=st):
     where.plotly_chart(f, width="stretch")
 def kpis(items):
     for c, (label, value) in zip(st.columns(len(items)), items): c.metric(label, value)
+
+if page in extra.PAGES:
+    extra.render(page, d, raw, chosen, warn, limit); st.stop()
 
 if page == PAGES[0]:
     dims = {"segment": "Segment", "city": "City", "rfm_segment": "Customer group", "retention": "Activity"}
