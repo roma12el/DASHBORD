@@ -1,147 +1,120 @@
-import io
-from datetime import date
-from xml.sax.saxutils import escape
-import matplotlib; matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np, pandas as pd, plotly.express as px, streamlit as st
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Image, Spacer
+import plotly.express as px, streamlit as st
+import pandas as pd
+import analytics as an, reports
 
-NAVY, BLUE, HEAD, LINE = "#112277", "#2A5DB0", "#EDF2F9", "#B0B7BB"
-st.set_page_config(page_title="B2B Customer Dashboard", layout="wide")
-st.markdown(f"""<style>
-[data-testid="stAppViewContainer"]{{background:#FAFBFE;color:#111}}
-div[data-testid="stMetric"]{{background:{HEAD};border:1px solid {LINE};border-top:4px solid {NAVY};padding:10px}}
-div[data-testid="stMetric"] *{{color:{NAVY}}}
-.bar{{background:{NAVY};color:white;padding:14px;font:bold 22px Arial}}
-.sec{{color:{NAVY};font:bold 16px Arial;text-align:center;margin:20px 0 6px}}
-table.sas{{border-collapse:collapse;margin:auto;font:13px Arial;background:white;color:#111}}
-table.sas th{{background:{HEAD};color:{NAVY};border:1px solid {LINE};padding:5px 10px}}
-table.sas td{{border:1px solid {LINE};padding:4px 10px;text-align:right}}
-</style>""", unsafe_allow_html=True)
-st.markdown('<div class="bar">B2B Customer Dashboard and Report</div>', unsafe_allow_html=True)
+NAVY, BLUE, YELLOW = "#00386B", "#0058A3", "#FFDB00"
+st.set_page_config(page_title="B2B Customer Intelligence", layout="wide")
+st.markdown(f"""<style>[data-testid="stAppViewContainer"]{{background:#fff;color:#111}}
+.bar{{background:{NAVY};color:white;padding:14px 20px;font-size:22px;font-weight:700;border-bottom:5px solid {YELLOW}}}
+div[data-testid="stMetric"]{{background:#F5F7FA;border-left:4px solid {BLUE};padding:10px}}
+div[data-testid="stMetric"] *{{color:{NAVY}}}</style>""", unsafe_allow_html=True)
+st.markdown('<div class="bar">B2B Customer Intelligence</div>', unsafe_allow_html=True)
+st.caption("Synthetic data for demonstration. Not actual IKEA results.")
 
 src = st.sidebar.file_uploader("Upload customer file (CSV or Excel)", type=["csv", "xlsx"])
 if src is None:
     st.info("Upload your customer file in the sidebar."); st.stop()
 try:
-    d = pd.read_excel(src) if src.name.lower().endswith(".xlsx") else pd.read_csv(src, sep=None, engine="python", encoding="utf-8-sig")
+    raw = an.load(src.getvalue(), src.name)
 except Exception as e:
     st.error(f"Could not read this file: {e}"); st.stop()
-need = ["customer_name", "segment", "city", "total_orders", "total_spent_ttc_mad", "days_since_last_order"]
-miss = [c for c in need if c not in d.columns]
+miss = [c for c in an.NEED if c not in raw]
 if miss:
     st.error("Missing columns: " + ", ".join(miss)); st.stop()
 
-for col, label in [("segment", "Segment"), ("city", "City")]:
-    pick = st.sidebar.multiselect(label, sorted(d[col].dropna().astype(str).unique()))
+PAGES = ["Executive overview", "Sales and revenue", "Customers and RFM", "Retention and churn risk", "Services and opportunities", "Action center and data quality"]
+page = st.sidebar.radio("Section", PAGES)
+d = an.prepare(raw)
+chosen = []
+for col, label in [("segment", "Segment"), ("city", "City"), ("sector", "Sector")]:
+    pick = st.sidebar.multiselect(label, sorted(d[col].unique()))
     if pick:
-        d = d[d[col].isin(pick)]
-limit = st.sidebar.slider("Inactive after (days)", 30, 365, 180, 30)
-author = st.sidebar.text_input("Prepared by", "")
+        d = d[d[col].isin(pick)]; chosen.append(f"{label}: {', '.join(pick)}")
+limit = st.sidebar.slider("Inactive after (days)", 60, 365, 180, 30)
+warn = st.sidebar.slider("At risk after (days)", 30, limit - 30, min(90, limit - 30), 10)
 if d.empty:
     st.warning("No data for this selection."); st.stop()
+d = an.analyse(d, warn, limit)
 
-# customer status
-value, orders, days = d["total_spent_ttc_mad"], d["total_orders"], d["days_since_last_order"]
-high, active = value >= value.quantile(.75), days <= limit
-d = d.assign(status=np.select(
-    [high & active, high & ~active, active & (orders >= orders.median()), active],
-    ["1 Key account", "2 High value at risk", "3 Loyal", "4 To develop"], "5 Dormant"))
-n, total = len(d), value.sum()
+total, orders = d.total_spent_ttc_mad.sum(), d.total_orders.sum()
+units, returned = d.units_bought.sum(), d.units_returned.sum()
+rate = returned / units if units else 0
+repeat = (d.total_orders >= 2).mean()
+findings = an.insights(d, limit)
+seg, city, sector, cat, chan, mgr, rfm = [an.group(d, c) for c in ["segment", "city", "sector", "favorite_category", "preferred_channel", "account_manager", "rfm_segment"]]
+status = an.group(d, "retention")
+listing = d.sort_values("priority", ascending=False)[["customer_name", "segment", "city", "total_spent_ttc_mad", "total_orders", "days_since_last_order", "account_manager", "retention", "rfm_segment", "priority", "next_action", "cross_sell", "upsell"]]
+services = [c for c in d if c.startswith("used_")]
+adopt = pd.DataFrame([{"Segment": s, **{c[5:].replace("_", " "): round(100 * (g[c] == "Yes").mean(), 1) for c in services}} for s, g in d.groupby("segment")])
 
-def freq(col, name):
-    g = d.groupby(col).agg(Customers=("customer_name", "size"), Revenue=("total_spent_ttc_mad", "sum"))
-    g = g.sort_values("Revenue", ascending=False) if col != "status" else g
-    g["Percent"] = g["Revenue"] / max(g["Revenue"].sum(), 1) * 100
-    g["Cumulative %"] = g["Percent"].cumsum()
-    return g.reset_index().rename(columns={col: name, "Revenue": "Revenue (MAD)"})
+def table(t, title=None):
+    if title: st.subheader(title)
+    st.dataframe(t, hide_index=True, width="stretch")
+def bar(t, x, y, title, where=st):
+    f = px.bar(t, x=x, y=y, orientation="h", title=title, color_discrete_sequence=[BLUE], template="plotly_white")
+    f.update_yaxes(autorange="reversed", title="")
+    where.plotly_chart(f, width="stretch")
+def kpis(items):
+    for c, (label, value) in zip(st.columns(len(items)), items): c.metric(label, value)
 
-means = d[["total_spent_ttc_mad", "total_orders", "days_since_last_order"]].describe().T.reset_index()
-means.columns = ["Variable", "N", "Mean", "Std Dev", "Min", "Q1", "Median", "Q3", "Max"]
-means["Variable"] = ["Spend (MAD)", "Orders", "Days since order"]
-cols = ["customer_name", "segment", "city", "total_orders", "total_spent_ttc_mad", "days_since_last_order"]
-names = ["Customer", "Segment", "City", "Orders", "Spend (MAD)", "Days since order"]
-def listing(x):
-    x = x.sort_values("total_spent_ttc_mad", ascending=False)[cols]
-    x.columns = names
-    return x
-top, risk = listing(d).head(10), listing(d[d["status"] == "2 High value at risk"])
-seg, city, status = freq("segment", "Segment"), freq("city", "City"), freq("status", "Status")
-
-findings = [f"{n:,} customers spent {total:,.0f} MAD (TTC) in {orders.sum():,.0f} orders.",
-            f"{seg.iloc[0, 0]} is the first segment: {seg['Percent'][0]:.1f}% of revenue.",
-            f"{city.iloc[0, 0]} is the first city: {city['Percent'][0]:.1f}% of revenue.",
-            f"The top 10 customers bring {top['Spend (MAD)'].sum() / max(total, 1):.1%} of revenue."]
-actions = [f"Contact high-value inactive customers first: {len(risk)} found (past spend: {risk['Spend (MAD)'].sum():,.0f} MAD).",
-           f"Give each of the {int((high & active).sum())} key accounts a named follow-up.",
-           f"Make a follow-up offer to the {int((d['status'] == '4 To develop').sum())} customers to develop."]
-if "SYNTHETIC" in src.name.upper():
-    findings.append("Note: synthetic data, for demonstration only.")
-
-tables = [("Table 1. Summary statistics (MEANS)", means), ("Table 2. Revenue by segment (FREQ)", seg),
-          ("Table 3. Revenue by city", city), ("Table 4. Customer status", status),
-          ("Table 5. Top 10 customers", top), ("Table 6. High value at risk (first 15)", risk.head(15))]
-services = [c for c in d.columns if c.startswith("used_")]
-if services:
-    rows = [[c[5:].replace("_", " ").title(), int((d[c] == "Yes").sum()), (d[c] == "Yes").mean() * 100] for c in services]
-    tables.append(("Table 7. Service adoption", pd.DataFrame(rows, columns=["Service", "Customers", "Percent"]).sort_values("Percent", ascending=False)))
-
-def fmt(t):
-    return t.apply(lambda s: s.map(lambda v: "." if pd.isna(v) else f"{v:,.1f}" if isinstance(v, float) else str(v)))
-
-def make_pdf():
-    S = getSampleStyleSheet()
-    for k in ["Title", "Heading2"]:
-        S[k].textColor = colors.HexColor(NAVY)
-    cell = S["BodyText"].clone("c", fontSize=7, leading=9)
-    head = cell.clone("h", fontName="Helvetica-Bold", textColor=colors.HexColor(NAVY))
-    story = [Paragraph("B2B Customer Report", S["Title"]),
-             Paragraph(escape(f"{author}  {date.today():%d %B %Y}. Inactive: no order for more than {limit} days."), S["Normal"]),
-             Paragraph("Key findings", S["Heading2"])]
-    story += [Paragraph(escape(f), S["Normal"], bulletText="•") for f in findings]
-    story += [Paragraph("Recommended actions", S["Heading2"])]
-    story += [Paragraph(escape(a), S["Normal"], bulletText="•") for a in actions]
-    fig, ax = plt.subplots(figsize=(7, 2.8), dpi=170)
-    ax.barh(seg["Segment"], seg["Revenue (MAD)"] / 1e6, color=BLUE, edgecolor=NAVY)
-    ax.invert_yaxis(); ax.set_title("Revenue by segment (million MAD)", color=NAVY)
-    img = io.BytesIO(); fig.tight_layout(); fig.savefig(img, format="png"); plt.close(fig); img.seek(0)
-    story += [Spacer(1, 10), Image(img, width=500, height=200)]
-    for title, t in tables:
-        rows = [[Paragraph(escape(str(c)), head) for c in t.columns]]
-        rows += [[Paragraph(escape(v), cell) for v in r] for r in fmt(t).values]
-        tb = Table(rows, colWidths=[515 / len(t.columns)] * len(t.columns), repeatRows=1)
-        tb.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(HEAD)), ("GRID", (0, 0), (-1, -1), .5, colors.HexColor(LINE))]))
-        story += [Paragraph(title, S["Heading2"]), tb]
-    buf = io.BytesIO()
-    page = lambda c, doc: c.drawRightString(555, 25, f"Page {doc.page}")
-    SimpleDocTemplate(buf, leftMargin=40, rightMargin=40).build(story, onFirstPage=page, onLaterPages=page)
-    return buf.getvalue()
-
-def show(title, t):
-    st.markdown(f'<div class="sec">{title}</div><div style="overflow-x:auto">{fmt(t).to_html(index=False, classes="sas", border=0)}</div>', unsafe_allow_html=True)
-
-st.download_button("Download PDF report", make_pdf(), "b2b_report.pdf", "application/pdf", type="primary")
-k = st.columns(4)
-k[0].metric("Customers", f"{n:,}")
-k[1].metric("Revenue (M MAD)", f"{total / 1e6:,.1f}")
-k[2].metric("Average order (MAD)", f"{total / max(orders.sum(), 1):,.0f}")
-k[3].metric("High value at risk", len(risk))
-t1, t2, t3 = st.tabs(["Dashboard", "SAS tables", "Action plan"])
-with t1:
-    for f in findings:
-        st.write("- " + f)
+if page == PAGES[0]:
+    kpis([("Customers", f"{len(d):,}"), ("Revenue (M MAD)", f"{total / 1e6:,.1f}"), ("Orders", f"{orders:,.0f}"), ("Average order (MAD)", f"{total / orders if orders else 0:,.0f}"), ("Repeat customers", f"{repeat:.0%}")])
+    a, b = st.columns(2); bar(seg, "Revenue", "segment", "Revenue by segment", a); bar(status, "Customers", "retention", "Customers by activity", b)
+    st.subheader("Business insights")
+    for r in findings.itertuples():
+        with st.container(border=True):
+            st.markdown(f"**{r.Finding}**  \nEvidence: {r.Evidence}  \nImplication: {r.Implication}  \nAction: {r.Action}")
+elif page == PAGES[1]:
+    kpis([("Units bought", f"{units:,.0f}"), ("Units returned", f"{returned:,.0f}"), ("Return rate", f"{rate:.2%}"), ("Top 10 share", f"{d.total_spent_ttc_mad.nlargest(10).sum() / total if total else 0:.1%}")])
+    for t, c, name in [(seg, "segment", "segment"), (city, "city", "city"), (sector, "sector", "business sector"), (cat, "favorite_category", "customers' favorite category"), (chan, "preferred_channel", "preferred channel")]:
+        a, b = st.columns(2); bar(t, "Revenue", c, f"Revenue by {name}", a)
+        with b: table(t[[c, "Customers", "Average_spend", "Revenue_%", "Return_%"]])
+    st.caption("Category and channel are each customer's preference: their whole spend is counted there, not actual sales per category or channel.")
+    cols = ["customer_name", "segment", "total_spent_ttc_mad", "total_orders"]
+    table(d.nlargest(10, "total_spent_ttc_mad")[cols], "Top 10 customers"); table(d.nsmallest(10, "total_spent_ttc_mad")[cols], "Bottom 10 customers")
+elif page == PAGES[2]:
+    st.info("R, F and M are scored 1 to 5 by rank (5 is best). New: first order within 365 days of the latest order in the data.")
+    a, b = st.columns(2); bar(rfm, "Customers", "rfm_segment", "Customers by group", a); bar(rfm, "Revenue", "rfm_segment", "Revenue by group", b)
+    table(pd.DataFrame({"Group": ["Champions", "Loyal Customers", "Potential Loyalists", "New Customers", "At Risk", "Hibernating", "Others"], "What to do": ["Reward and protect", "Offer services and bundles", "Encourage the next order", "Onboard and follow up", "Call before they leave", "Low-cost reactivation", "Review individually"]}))
+    table(d[["customer_name", "segment", "R", "F", "M", "rfm_segment", "total_spent_ttc_mad"]], "Customer RFM table")
+elif page == PAGES[3]:
+    st.info(f"Active: up to {warn} days. At risk: {warn + 1} to {limit}. Inactive: over {limit} or never ordered. These are rules, not churn rates or predictions.")
+    n = d.retention.value_counts()
+    kpis([("Active", n.get("Active", 0)), ("At risk", n.get("At risk", 0)), ("Inactive", n.get("Inactive", 0)), ("High value not active", int((d.high_value & (d.retention != "Active")).sum()))])
+    st.plotly_chart(px.histogram(d, x="days_since_last_order", nbins=30, title="Days since last order", color_discrete_sequence=[BLUE], template="plotly_white"), width="stretch")
+    table(pd.crosstab(d.sector, d.retention).reset_index(), "Activity by sector")
+    table(listing[listing.retention != "Active"], "Reactivation opportunities")
+elif page == PAGES[4]:
+    st.info("Suggestions come from simple rules on services used, favorite category, segment and spend. Validate them with the customer.")
+    long = adopt.melt("Segment", var_name="Service", value_name="Adoption %")
+    st.plotly_chart(px.bar(long, x="Adoption %", y="Segment", color="Service", barmode="group", template="plotly_white"), width="stretch")
+    table(adopt, "Adoption by segment (%)")
+    table(listing[listing.cross_sell != ""][["customer_name", "segment", "total_spent_ttc_mad", "cross_sell"]], "Cross-selling")
+    table(listing[listing.upsell != ""][["customer_name", "segment", "total_spent_ttc_mad", "upsell"]], "Upselling")
+else:
+    st.info("Priority (0 to 100): 50 points spend rank, 30 points inactivity, 20 points no account manager.")
+    table(mgr[["account_manager", "Customers", "Revenue", "Average_spend"]], "Account management")
+    views = {"All": listing, "High value at risk": listing[d.loc[listing.index].high_value & (listing.retention != "Active")], "Reactivation": listing[listing.retention == "Inactive"], "No account manager": listing[listing.account_manager != "Yes"], "Cross-selling": listing[listing.cross_sell != ""]}
+    pick = st.selectbox("Action list", list(views)); q = st.text_input("Search customer name")
+    out = views[pick]
+    if q: out = out[out.customer_name.astype(str).str.contains(q, case=False, regex=False)]
+    table(out)
     a, b = st.columns(2)
-    for box, g, c in [(a, seg, "Segment"), (b, city, "City"), (a, status, "Status")]:
-        fig = px.bar(g, x="Revenue (MAD)", y=c, orientation="h", title=f"Revenue by {c.lower()}", color_discrete_sequence=[BLUE])
-        fig.update_yaxes(autorange="reversed")
-        box.plotly_chart(fig, width="stretch")
-with t2:
-    for title, t in tables:
-        show(title, t)
-with t3:
-    for a in actions:
-        st.write("- " + a)
-    show("High value at risk: full list", risk)
-    st.download_button("Export list (CSV)", risk.to_csv(index=False, sep=";").encode("utf-8-sig"), "to_contact.csv", "text/csv")
+    a.download_button("Export CSV", out.to_csv(index=False, sep=";").encode("utf-8-sig"), "action_list.csv", "text/csv")
+    b.download_button("Export Excel", reports.excel({"Actions": out}), "action_list.xlsx")
+    q_table = an.quality(raw)
+    st.subheader("Data quality (whole uploaded file)")
+    st.caption("Your file is never modified. Analysis uses a copy with numbers and dates converted and blank labels set to Unknown.")
+    if len(q_table): table(q_table)
+    else: st.success("No problems detected.")
+
+st.sidebar.divider()
+if st.sidebar.button("Prepare reports"):
+    summary = f"{len(d):,} customers, {total:,.0f} MAD, {orders:,.0f} orders, {rate:.2%} returns, {repeat:.0%} repeat. Filters: {'; '.join(chosen) or 'none'}. At risk after {warn} days, inactive after {limit}."
+    short = listing[["customer_name", "total_spent_ttc_mad", "retention", "priority", "next_action"]]
+    cross = listing[listing.cross_sell != ""][["customer_name", "cross_sell"]]
+    cols = ["Customers", "Revenue", "Revenue_%"]
+    sections = [("Sales by segment", seg[["segment"] + cols]), ("Sales by city", city[["city"] + cols]), ("RFM segments", rfm[["rfm_segment"] + cols]), ("Retention", status[["retention"] + cols]), ("Cross-selling (first 15)", cross.head(15)), ("Upselling (first 10)", listing[listing.upsell != ""][["customer_name", "upsell"]].head(10)), ("Priority customers (top 20)", short.head(20))]
+    charts = [("Revenue by segment (MAD)", seg.set_index("segment").Revenue), ("Customers by RFM group", rfm.set_index("rfm_segment").Customers)]
+    st.sidebar.download_button("Download PDF", reports.pdf(summary, sections, charts, findings), "b2b_report.pdf", "application/pdf")
+    st.sidebar.download_button("Download Excel", reports.excel({"Customers": listing, "Segments": seg, "Cities": city, "RFM": rfm, "Insights": findings}), "b2b_report.xlsx")
